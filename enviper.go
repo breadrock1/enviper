@@ -110,6 +110,15 @@ func (e *Enviper) bindEnvs(in interface{}, prev ...string) {
 			}
 		}
 	case reflect.Slice, reflect.Array:
+		if !sliceNeedsIndexedBinding(ifv.Type()) {
+			// Slices of primitives are bound as a whole key, preserving viper's
+			// comma-separated env handling (e.g. PREF_X=a,b).
+			env := strings.Join(prev, ".")
+			// Viper.BindEnv will never return error
+			// because env is always non empty string
+			_ = e.Viper.BindEnv(env)
+			return
+		}
 		e.bindEnvSlice(ifv, prev)
 	default:
 		env := strings.Join(prev, ".")
@@ -147,6 +156,18 @@ func structFieldSeg(st reflect.Type, i int, tagName string) (seg string, squash 
 	return tv, false, true
 }
 
+// sliceNeedsIndexedBinding reports whether the elements of a slice or array are
+// composite values (structs or maps) whose fields can be overridden by env vars
+// addressed by element index. Slices of primitives keep viper's default behavior
+// and are bound as a whole key.
+func sliceNeedsIndexedBinding(t reflect.Type) bool {
+	t = t.Elem()
+	for t.Kind() == reflect.Ptr {
+		t = t.Elem()
+	}
+	return t.Kind() == reflect.Struct || t.Kind() == reflect.Map
+}
+
 // bindEnvSlice binds environment variables for the elements of a slice field.
 // Slice elements are referenced by their index: the address of the first element
 // of `storage.s3` maps to `PREF_STORAGE_S3_0_ADDRESS`. Unlike maps and scalars —
@@ -163,31 +184,46 @@ func (e *Enviper) bindEnvSlice(sv reflect.Value, prev []string) {
 		return
 	}
 
-	e.Viper.Set(strings.Join(prev, "."), e.envMergedValue(sv, prev))
+	merged, found := e.envMergedValue(sv, prev)
+	if !found {
+		// No indexed env var is set: leave the config-file value untouched.
+		// Viper.Set writes into the override layer, so calling it unconditionally
+		// would make the value sticky and take precedence over flags.
+		return
+	}
+
+	e.Viper.Set(strings.Join(prev, "."), merged)
 }
 
 // envMergedValue returns the value for the subtree rooted at v, where env vars
 // (addressed by the path prev) override the config-file values already present in
-// v from the first unmarshal. It mirrors the traversal rules of bindEnvs.
-func (e *Enviper) envMergedValue(v reflect.Value, prev []string) any {
+// v from the first unmarshal. It mirrors the traversal rules of bindEnvs. The
+// second result reports whether at least one env var was found in the subtree, so
+// callers can avoid writing an unnecessary override.
+func (e *Enviper) envMergedValue(v reflect.Value, prev []string) (any, bool) {
 	switch v.Kind() {
-	case reflect.Interface, reflect.Ptr:
+	case reflect.Interface:
 		if v.IsNil() {
-			return nil
+			return nil, false
+		}
+		return e.envMergedValue(v.Elem(), prev)
+	case reflect.Ptr:
+		if v.IsNil() {
+			// Allocate a pointer only when an env var actually sets a value
+			// under it; otherwise unmarshaling would materialize an empty struct
+			// that was absent in the config file.
+			val, found := e.envMergedValue(reflect.New(v.Type().Elem()).Elem(), prev)
+			if !found {
+				return nil, false
+			}
+			return val, true
 		}
 		return e.envMergedValue(v.Elem(), prev)
 	case reflect.Struct:
 		m := make(map[string]any)
+		found := false
 		for i := 0; i < v.NumField(); i++ {
 			fv := v.Field(i)
-			if fv.Kind() == reflect.Ptr {
-				// Mirror bindEnvs: dereference named pointers, allocating a zero
-				// value if it is nil so that env vars can still fill it.
-				if fv.IsNil() {
-					fv = reflect.New(fv.Type().Elem())
-				}
-				fv = fv.Elem()
-			}
 
 			seg, squash, ok := structFieldSeg(v.Type(), i, e.TagName())
 			if !ok {
@@ -196,40 +232,51 @@ func (e *Enviper) envMergedValue(v reflect.Value, prev []string) any {
 
 			if squash {
 				// Squash flattens the sub-struct into the current level.
-				sub := e.envMergedValue(fv, prev)
-				for k, subv := range sub.(map[string]any) {
-					m[k] = subv
+				sub, subFound := e.envMergedValue(fv, prev)
+				if subm, ok := sub.(map[string]any); ok {
+					for k, subv := range subm {
+						m[k] = subv
+					}
 				}
+				found = found || subFound
 				continue
 			}
 
-			m[seg] = e.envMergedValue(fv, append(prev, seg))
+			val, fieldFound := e.envMergedValue(fv, append(prev, seg))
+			m[seg] = val
+			found = found || fieldFound
 		}
-		return m
+		return m, found
 	case reflect.Map:
 		m := make(map[string]any)
+		found := false
 		iter := v.MapRange()
 		for iter.Next() {
 			if key, ok := iter.Key().Interface().(string); ok {
-				m[key] = e.envMergedValue(iter.Value(), append(prev, key))
+				val, itemFound := e.envMergedValue(iter.Value(), append(prev, key))
+				m[key] = val
+				found = found || itemFound
 			}
 		}
-		return m
+		return m, found
 	case reflect.Slice, reflect.Array:
 		if v.Len() == 0 {
-			return v.Interface()
+			return v.Interface(), false
 		}
 		out := make([]any, v.Len())
+		found := false
 		for i := 0; i < v.Len(); i++ {
-			out[i] = e.envMergedValue(v.Index(i), append(prev, strconv.Itoa(i)))
+			val, itemFound := e.envMergedValue(v.Index(i), append(prev, strconv.Itoa(i)))
+			out[i] = val
+			found = found || itemFound
 		}
-		return out
+		return out, found
 	default:
 		key := strings.Join(prev, ".")
 		if val, ok := e.envValue(key); ok {
-			return val
+			return val, true
 		}
-		return v.Interface()
+		return v.Interface(), false
 	}
 }
 
