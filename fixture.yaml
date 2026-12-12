@@ -14,9 +14,11 @@ PrimitiveMap:
 Quuux: true
 quuux_ptr:
   Value: testptr2
-storage:
-  s3:
-    - address: file-addr-0
-      port: 9000
-    - address: file-addr-1
-      port: 9001
+PrimitiveSlice:
+  - file1
+  - file2
+StructSlice:
+  - Value: item0
+    Ptr:
+      Value: ptr0
+  - Value: item1
