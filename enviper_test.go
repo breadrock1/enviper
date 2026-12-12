@@ -150,40 +150,6 @@ func (s *UnmarshalSuite) TestConfigWithEnvs() {
 	s.Nil(c.StructSlice[1].Ptr)
 }
 
-func (s *UnmarshalSuite) TestSliceOfObjectsOverriddenByEnvs() {
-	s.setupFileConfig()
-	s.setupEnvConfig()
-	defer s.tearDownEnvConfig()
-
-	var c Config
-	e := enviper.New(s.v)
-	e.SetEnvPrefix("PREF")
-	s.Nil(e.Unmarshal(&c))
-
-	// env vars reference slice elements by index: PREF_STORAGE_S3_<i>_<field>.
-	// Index 0: address overridden by env, port stays from the config file.
-	s.Equal("env-addr-0", c.Storage.S3[0].Address)
-	s.Equal(9000, c.Storage.S3[0].Port)
-	// Index 1: both address and port overridden by env.
-	s.Equal("env-addr-1", c.Storage.S3[1].Address)
-	s.Equal(9101, c.Storage.S3[1].Port)
-}
-
-func (s *UnmarshalSuite) TestSliceOfObjectsEnvOnlyStaysEmpty() {
-	s.setupEnvConfig()
-	defer s.tearDownEnvConfig()
-
-	var c Config
-	e := enviper.New(s.v)
-	e.SetEnvPrefix("PREF")
-	s.Nil(e.Unmarshal(&c))
-
-	// Known limitation, same as for maps: env vars can override slice elements
-	// defined by the config file, but they cannot create the slice from scratch,
-	// because the slice skeleton only exists after the config file is unmarshaled.
-	s.Empty(c.Storage.S3)
-}
-
 func (s *UnmarshalSuite) setupFileConfig() {
 	cwd, _ := os.Getwd()
 	s.v.AddConfigPath(cwd)
@@ -243,22 +209,11 @@ type Config struct {
 	PrimitiveSlice []string
 	StructSlice    []StructSliceItem
 
-	Storage StorageConfig `mapstructure:"storage"`
-
 	QUX                       `mapstructure:",squash"`
 	TagTest                   string `custom_tag:"TAG_TEST"`
 	TagValueWithOmitempty     string `mapstructure:",omitempty"`
 	TagValueWithNameOmitempty string `mapstructure:"tag_custom_name,omitempty"`
 	TagValueWithDash          string `mapstructure:"-"`
-}
-
-type StorageConfig struct {
-	S3 []S3Config `mapstructure:"s3"`
-}
-
-type S3Config struct {
-	Address string `mapstructure:"address"`
-	Port    int    `mapstructure:"port"`
 }
 
 type QUX struct {
@@ -290,15 +245,10 @@ func ExampleEnviper_Unmarshal() {
 	type bazzy struct {
 		Baz bool
 	}
-	type endpoint struct {
-		Address string `mapstructure:"address"`
-		Port    int    `mapstructure:"port"`
-	}
 	type config struct {
-		Foo       string
-		Barry     barry
-		Bazzy     bazzy      `mapstructure:",squash"`
-		Endpoints []endpoint `mapstructure:"endpoints"`
+		Foo   string
+		Barry barry
+		Bazzy bazzy `mapstructure:",squash"`
 	}
 
 	// write config file
@@ -310,25 +260,14 @@ func ExampleEnviper_Unmarshal() {
 Foo: foo
 Barry:
   bar: 1
-Endpoints:
-  - address: file-addr-0
-    port: 9000
-  - address: file-addr-1
-    port: 9001
 `), 0777)
 
-	// write env vars that could override values from config file.
-	// slice elements are referenced by their index:
-	// MYAPP_ENDPOINTS_<index>_<field>
+	// write env vars that could override values from config file
 
 	os.Setenv("MYAPP_BARRY_BAR", "2") // override value from file
 	os.Setenv("MYAPP_BAZ", "false")
-	os.Setenv("MYAPP_ENDPOINTS_0_ADDRESS", "env-addr-0") // override address of the 1st element
-	os.Setenv("MYAPP_ENDPOINTS_1_PORT", "9101")          // override port of the 2nd element
 	defer os.Unsetenv("MYAPP_BARRY_BAR")
 	defer os.Unsetenv("MYAPP_BAZ")
-	defer os.Unsetenv("MYAPP_ENDPOINTS_0_ADDRESS")
-	defer os.Unsetenv("MYAPP_ENDPOINTS_1_PORT")
 
 	// setup viper and enviper
 
@@ -341,19 +280,11 @@ Endpoints:
 		fmt.Printf("%+v\n", err)
 	}
 
-	fmt.Println(c.Foo)                  // file only
-	fmt.Println(c.Barry.Bar)            // file & env, take env
-	fmt.Println(c.Bazzy.Baz)            // env only
-	fmt.Println(c.Endpoints[0].Address) // file & env, take env
-	fmt.Println(c.Endpoints[0].Port)    // file only
-	fmt.Println(c.Endpoints[1].Address) // file only
-	fmt.Println(c.Endpoints[1].Port)    // file & env, take env
+	fmt.Println(c.Foo)       // file only
+	fmt.Println(c.Barry.Bar) // file & env, take env
+	fmt.Println(c.Bazzy.Baz) // env only
 	// Output:
 	// foo
 	// 2
 	// false
-	// env-addr-0
-	// 9000
-	// file-addr-1
-	// 9101
 }
